@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TPMS · Bluetooth</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;max-width:560px;padding:24px 16px;background:#0a1018;color:#f2f6fa;font:16px/1.45 system-ui}
+header,footer{display:flex;justify-content:space-between;color:#69edc5;align-items:center;font-weight:650;font-size:13px;letter-spacing:1px}
+h1{font-size:clamp(23px,6.7vw,34px);margin:24px 0 6px}
+p,small,footer{color:#afbdce}p{margin:6px 0 18px;font-size:14px}
+button{border:0;border-radius:12px;width:100%;padding:14px 5px;background:#61edc4;color:#071d19;font:600 16px system-ui}
+button:disabled{opacity:.55}button.on{background:#263548;color:white}
+main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:18px 0}
+article{background:#14202d;padding:15px 11px;border:1px solid #293847;border-radius:16px;font-size:clamp(12px,3.55vw,16px)}
+strong{display:block;color:#62ebc4;font-size:clamp(29px,9vw,45px);font-variant-numeric:tabular-nums;margin:10px 0 1px}
+small{display:block;font-size:13px}article.old strong{color:#e6bc76}
+footer{letter-spacing:0;font-weight:400}details{font-size:14px;margin-top:22px;color:#afbdce}summary{cursor:pointer}
+</style>
+<header><span>TPMS · BLE</span><span>3.0 / ТЕСТ</span></header>
+<h1>Давление в шинах · бар</h1>
+<p id="state" role="status">Нажмите «Подключить» и выберите TPMS.</p>
+<button id="connect">Подключить</button>
+<main id="wheels"></main>
+<footer><span id="device">Нет связи</span><span id="time"></span></footer>
+<details><summary>Первое подключение</summary>
+<ol><li>В диагностике ESP32 откройте «Bluetooth LE», введите пароль Wi-Fi и разрешите привязку на 60 секунд.</li>
+<li>Вернитесь в Bluefy. Выберите свою TPMS и введите шестизначный PIN в окне iOS. Если требуется, подключитесь повторно.</li>
+<li>После привязки Wi-Fi TPMS можно отключить на телефоне. Оставьте страницу открытой для проверки.</li></ol>
+Показаны только привязанные колёса. Время под давлением — возраст пакета от датчика. Янтарный цвет означает возраст от трёх минут. Время внизу — последнее чтение по BLE.</details>
+<script>
+const $=id=>document.getElementById(id)
+const service='7b130000-3416-4651-89da-584ba3ce7110',characteristic='7b130001-3416-4651-89da-584ba3ce7110'
+const names=['Переднее левое','Переднее правое','Заднее левое','Заднее правое']
+let device,session=0,timer,watch
+function render(view){
+ if(view&&view.byteLength!==20)throw Error('Неверный формат данных')
+ $('wheels').innerHTML=names.map((name,i)=>{
+  const o=5*i,age=view?.getUint16(o+3,true),pressure=view?.getUint16(o,true),temp=view?.getUint8(o+2)
+  const missing=!view||age===65535||(!pressure&&!temp&&!age)
+  const text=!view?'Нет связи':age===65535?'Ждём пакет':missing?'Нет привязки':(temp-50)+' °C · '+(age===65534?'≥':'')+age+' с'
+  return '<article class="'+(!missing&&age>=180?'old':'')+'">'+name+'<strong>'+(missing?'—':(pressure/10000).toFixed(2).replace('.',','))+'</strong><small>'+text+'</small></article>'
+ }).join('')
+}
+function stop(message){
+ session++;clearTimeout(timer);clearTimeout(watch)
+ const old=device;device=null
+ if(old?.gatt.connected)old.gatt.disconnect()
+ $('state').textContent=message
+ $('connect').disabled=false;$('connect').textContent='Подключить';$('connect').className=''
+ $('device').textContent='Нет связи';$('time').textContent='';render()
+}
+async function connect(){
+ if(device)return stop('Отключено')
+ const current=++session
+ $('connect').disabled=true
+ $('state').textContent='Выберите устройство TPMS…'
+ try{
+  const chosen=await navigator.bluetooth.requestDevice({filters:[{services:[service]}]})
+  if(current!==session)return
+  device=chosen
+  device.addEventListener('gattserverdisconnected',()=>{if(current===session)stop('Связь прервана. Проверьте привязку и подключитесь снова.')},{once:true})
+  $('state').textContent='Подключение · при запросе введите PIN в окне iOS'
+  watch=setTimeout(()=>stop('Время подключения истекло'),65000)
+  const server=await chosen.gatt.connect()
+  if(current!==session){server.disconnect();return}
+  const svc=await server.getPrimaryService(service)
+  const value=await svc.getCharacteristic(characteristic)
+  const firstDeadline=Date.now()+60000
+  let received=false
+  async function poll(){
+   if(current!==session)return
+   try{
+    const view=await value.readValue()
+    if(current!==session)return
+    clearTimeout(watch)
+    render(view)
+    received=true
+    $('device').textContent=chosen.name||'TPMS'
+    $('state').textContent='Подключено по Bluetooth · опрос каждые 2 с'
+    $('connect').disabled=false;$('connect').className='on';$('connect').textContent='Отключить'
+    $('time').textContent=new Date().toLocaleTimeString()
+    watch=setTimeout(()=>stop('Нет ответа по BLE'),9000)
+    timer=setTimeout(poll,2000)
+   }catch(e){
+    if(current!==session)return
+    // Завершение обмена ключами iOS может опередить готовность характеристики.
+    if(!received&&chosen.gatt.connected&&Date.now()<firstDeadline){timer=setTimeout(poll,1200);return}
+    stop('Ошибка чтения. Проверьте сопряжение и повторите подключение. '+e.message)
+   }
+  }
+  await poll()
+ }catch(e){if(current===session)stop('Не удалось подключиться. '+e.message)}
+}
+render()
+$('connect').onclick=connect
+if(!window.isSecureContext||!navigator.bluetooth?.requestDevice){
+ $('state').textContent='Откройте страницу по HTTPS в Bluefy с доступом к Bluetooth.'
+ $('connect').disabled=true
+}
+</script></html>
